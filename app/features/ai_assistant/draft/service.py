@@ -533,7 +533,7 @@ def generate_draft(
             db=db,
             query=search_query,
             top_k=5,
-            min_score=0.55,
+            min_score=0.30,
         )
 
         retrieved_doc_ids = list({
