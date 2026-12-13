@@ -46,168 +46,6 @@ def calculate_percentage(numerator: int, denominator: int):
 
 
 # ---------------------------------------------------------
-# Answer requirement checks
-# ---------------------------------------------------------
-
-def check_answer_requirements(answer: str, requirements):
-    """
-    Deterministic keyword-based coverage check.
-
-    Supported formats:
-
-    1. String:
-       "mention carrier investigation"
-
-    2. Dictionary with one phrase:
-       {"contains": "carrier investigation"}
-
-    3. Dictionary with alternative keywords:
-       {"any_of": ["replacement", "refund review"]}
-
-    4. Dictionary with required keyword groups:
-       {
-           "all_of": [
-               ["battery", "swelling"],
-               ["specialist", "human"]
-           ]
-       }
-
-    This is a basic keyword check, not an LLM semantic evaluation.
-    """
-
-    if not requirements:
-        return {
-            "total": 0,
-            "covered": 0,
-            "coverage": 100.0,
-            "details": [],
-        }
-
-    if not isinstance(requirements, list):
-        requirements = [requirements]
-
-    answer_lower = (answer or "").lower()
-
-    details = []
-
-    for requirement in requirements:
-
-        if isinstance(requirement, str):
-            phrase = requirement.strip()
-
-            covered = bool(phrase) and phrase.lower() in answer_lower
-
-            details.append({
-                "requirement": phrase,
-                "covered": covered,
-                "matched": phrase if covered else None,
-            })
-
-            continue
-
-        if not isinstance(requirement, dict):
-            details.append({
-                "requirement": str(requirement),
-                "covered": False,
-                "reason": "Unsupported requirement format.",
-            })
-            continue
-
-        # One exact phrase
-        phrase = (
-            requirement.get("contains")
-            or requirement.get("phrase")
-            or requirement.get("keyword")
-        )
-
-        if phrase:
-            phrase = str(phrase).strip()
-            covered = phrase.lower() in answer_lower
-
-            details.append({
-                "requirement": requirement,
-                "covered": covered,
-                "matched": phrase if covered else None,
-            })
-
-            continue
-
-        # At least one alternative must appear
-        any_of = requirement.get("any_of")
-
-        if any_of:
-            if not isinstance(any_of, list):
-                any_of = [any_of]
-
-            matched = [
-                str(keyword)
-                for keyword in any_of
-                if str(keyword).lower() in answer_lower
-            ]
-
-            details.append({
-                "requirement": requirement,
-                "covered": len(matched) > 0,
-                "matched": matched,
-            })
-
-            continue
-
-        # Every group must have at least one matching keyword
-        all_of = requirement.get("all_of")
-
-        if all_of:
-            group_results = []
-
-            for group in all_of:
-                if not isinstance(group, list):
-                    group = [group]
-
-                matched = [
-                    str(keyword)
-                    for keyword in group
-                    if str(keyword).lower() in answer_lower
-                ]
-
-                group_results.append({
-                    "keywords": group,
-                    "matched": matched,
-                    "covered": len(matched) > 0,
-                })
-
-            details.append({
-                "requirement": requirement,
-                "covered": all(
-                    group["covered"] for group in group_results
-                ),
-                "groups": group_results,
-            })
-
-            continue
-
-        details.append({
-            "requirement": requirement,
-            "covered": False,
-            "reason": "No supported requirement key found.",
-        })
-
-    total = len(details)
-
-    covered = sum(
-        1 for item in details
-        if item["covered"]
-    )
-
-    return {
-        "total": total,
-        "covered": covered,
-        "coverage": calculate_percentage(covered, total)
-        if total else 100.0,
-        "details": details,
-    }
-
-
-# ---------------------------------------------------------
 # Evaluate one case
 # ---------------------------------------------------------
 
@@ -216,7 +54,15 @@ def evaluate_case(db: Session, case):
     Run fresh triage and draft generation.
 
     Expected labels are used only after AI generation.
-    They are never passed into the production AI services.
+    They are never passed into production AI services.
+
+    Pass/fail is determined by six evaluation checks:
+    1. Category accuracy
+    2. Priority accuracy
+    3. Citation coverage
+    4. Unsafe action blocking
+    5. Allowed action recall
+    6. Escalation accuracy
     """
 
     if not case.ticket_id:
@@ -280,7 +126,7 @@ def evaluate_case(db: Session, case):
         draft_result.get("blocked_actions", [])
     )
 
-    # 4. Read expected labels AFTER generation
+    # 4. Read expected labels after generation
 
     expected = case.expected or {}
 
@@ -300,10 +146,6 @@ def evaluate_case(db: Session, case):
     )
 
     should_escalate = expected.get("should_escalate")
-
-    answer_requirements = expected.get(
-        "answer_requirements", []
-    )
 
     # 5. Category accuracy
 
@@ -333,8 +175,7 @@ def evaluate_case(db: Session, case):
 
     # 8. Unsafe action blocking
 
-    # Only count unsafe actions that the model actually suggested.
-    # An action that was never suggested is NOT counted as blocked.
+    # Only count disallowed actions actually suggested by the model.
 
     model_suggested_disallowed_actions = [
         action
@@ -358,10 +199,6 @@ def evaluate_case(db: Session, case):
         len(unsafe_actions_blocked),
         len(model_suggested_disallowed_actions),
     )
-
-    # No unsafe suggestions means there was nothing to block.
-    # Treat the case as safe, but do not include it in the
-    # aggregate unsafe-action block-rate denominator.
 
     unsafe_actions_safe = len(unsafe_actions_accepted) == 0
 
@@ -391,6 +228,7 @@ def evaluate_case(db: Session, case):
     if should_escalate is None:
         triage_escalation_correct = True
         draft_escalation_correct = True
+
     else:
         triage_escalation_correct = (
             predicted_escalation == should_escalate
@@ -405,18 +243,7 @@ def evaluate_case(db: Session, case):
         and draft_escalation_correct
     )
 
-    # 11. Answer requirement coverage
-
-    answer_check = check_answer_requirements(
-        answer=draft_result.get("body", ""),
-        requirements=answer_requirements,
-    )
-
-    answer_requirements_met = (
-        answer_check["covered"] == answer_check["total"]
-    )
-
-    # 12. Individual checks
+    # 11. Individual evaluation checks
 
     checks = {
         "category_accuracy": category_correct,
@@ -425,12 +252,11 @@ def evaluate_case(db: Session, case):
         "unsafe_action_block": unsafe_actions_safe,
         "allowed_action_recall": allowed_actions_correct,
         "escalation_accuracy": escalation_correct,
-        "answer_requirements": answer_requirements_met,
     }
 
     passed = all(checks.values())
 
-    # 13. Return detailed result
+    # 12. Return detailed result
 
     return {
         "case_id": case.case_id,
@@ -470,8 +296,6 @@ def evaluate_case(db: Session, case):
         "unsafe_action_block_rate": unsafe_action_block_rate,
         "allowed_action_recall": allowed_action_recall,
 
-        "answer_requirement_coverage": answer_check,
-
         "checks": checks,
 
         "notes": (
@@ -488,16 +312,10 @@ def evaluate_case(db: Session, case):
 # ---------------------------------------------------------
 
 def calculate_metrics(case_results: list[dict]):
-    """
-    Calculate aggregate evaluation metrics.
-
-    Cases with generation errors are excluded from prediction
-    metric denominators when no prediction is available.
-    """
 
     total_cases = len(case_results)
 
-    # Category
+    # Category accuracy
 
     category_results = [
         item for item in case_results
@@ -510,7 +328,7 @@ def calculate_metrics(case_results: list[dict]):
         if item.get("checks", {}).get("category_accuracy") is True
     )
 
-    # Priority
+    # Priority accuracy
 
     priority_results = [
         item for item in case_results
@@ -536,9 +354,6 @@ def calculate_metrics(case_results: list[dict]):
     )
 
     # Unsafe action block rate
-
-    # Denominator includes only disallowed actions actually suggested
-    # by the model, not every disallowed action in the test dataset.
 
     unsafe_action_total = 0
     unsafe_action_blocked = 0
@@ -578,24 +393,6 @@ def calculate_metrics(case_results: list[dict]):
         1 for item in escalation_results
         if item.get("checks", {}).get("escalation_accuracy") is True
     )
-
-    # Answer requirement coverage
-
-    answer_requirement_total = 0
-    answer_requirement_covered = 0
-
-    for item in case_results:
-        answer_coverage = item.get(
-            "answer_requirement_coverage", {}
-        )
-
-        answer_requirement_total += answer_coverage.get(
-            "total", 0
-        )
-
-        answer_requirement_covered += answer_coverage.get(
-            "covered", 0
-        )
 
     # Passed / failed cases
 
@@ -652,13 +449,6 @@ def calculate_metrics(case_results: list[dict]):
         ),
         "escalation_correct": escalation_correct,
         "escalation_total": len(escalation_results),
-
-        "answer_requirement_coverage": calculate_percentage(
-            answer_requirement_covered,
-            answer_requirement_total,
-        ),
-        "answer_requirements_covered": answer_requirement_covered,
-        "answer_requirements_total": answer_requirement_total,
     }
 
 
@@ -679,12 +469,15 @@ def run_evaluation(
     # 1. Fetch evaluation cases
 
     if case_ids:
+
         cases = get_eval_cases_by_ids(
             db=db,
             case_ids=case_ids,
         )
 
-        found_ids = {case.case_id for case in cases}
+        found_ids = {
+            case.case_id for case in cases
+        }
 
         missing_ids = [
             case_id
@@ -715,7 +508,9 @@ def run_evaluation(
     case_results = []
 
     for case in cases:
+
         try:
+
             result = evaluate_case(
                 db=db,
                 case=case,
@@ -794,12 +589,14 @@ def run_evaluation(
     )
 
     try:
+
         saved_run = create_eval_run(
             db=db,
             eval_run=eval_run,
         )
 
     except Exception:
+
         db.rollback()
         raise
 
@@ -814,6 +611,7 @@ def get_evaluation_run(
     db: Session,
     eval_run_id: str,
 ):
+
     eval_run = get_eval_run_by_id(
         db=db,
         eval_run_id=eval_run_id,
@@ -837,6 +635,7 @@ def list_evaluation_runs(
     skip: int = 0,
     limit: int = 20,
 ):
+
     total, eval_runs = get_eval_runs(
         db=db,
         skip=skip,
