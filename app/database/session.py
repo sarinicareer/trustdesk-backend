@@ -25,6 +25,13 @@ else:
             "Missing database settings: " + ", ".join(missing_settings)
         )
 
+    connection_options = {}
+
+    if settings.db_host not in ("localhost", "127.0.0.1", "::1"):
+        connection_options["sslmode"] = "require"
+    else:
+        connection_options["sslmode"] = "disable"
+
     database_url = URL.create(
         drivername="postgresql+psycopg2",
         username=settings.db_user,
@@ -32,9 +39,8 @@ else:
         host=settings.db_host,
         port=settings.db_port,
         database=settings.db_name,
-        query={"sslmode": "require"},
+        query=connection_options,
     )
-
 
 engine = create_engine(
     database_url,

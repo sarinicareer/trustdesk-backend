@@ -1,54 +1,89 @@
 
-import torch
-import torch.nn.functional as F
-from transformers import AutoTokenizer, AutoModel
+import os
+import math
+import httpx
+import os
+import math
+from dotenv import load_dotenv
+import time
 
-MODEL_NAME = "BAAI/bge-small-en-v1.5"
+load_dotenv()
+MODEL_NAME = "voyage-4-lite"
+OUTPUT_DIMENSION = 512
 
-print("Loading BGE embedding model...", flush=True)
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-model = AutoModel.from_pretrained(MODEL_NAME)
-
-model.to(device)
-model.eval()
-
-print(f"BGE model loaded successfully on {device}!", flush=True)
+VOYAGE_API_URL = "https://api.voyageai.com/v1/embeddings"
 
 
-def generate_embedding(text: str) -> list[float]:
-    inputs = tokenizer(
-        text,
-        padding=True,
-        truncation=True,
-        max_length=512,
-        return_tensors="pt",
-    )
+def generate_embedding(
+    text: str,
+    input_type: str | None = None,
+) -> list[float]:
 
-    inputs = {key: value.to(device) for key, value in inputs.items()}
+    api_key = os.getenv("VOYAGE_API_KEY")
 
-    with torch.no_grad():
-        outputs = model(**inputs)
+    if not api_key:
+        raise RuntimeError("VOYAGE_API_KEY is not configured")
 
-        # BGE uses CLS-token pooling
-        embedding = outputs.last_hidden_state[:, 0]
+    if not text or not text.strip():
+        raise ValueError("Embedding input cannot be empty")
 
-        # Normalize embedding
-        embedding = F.normalize(embedding, p=2, dim=1)
+    payload = {
+        "input": [text],
+        "model": MODEL_NAME,
+        "input_type": input_type,
+        "output_dimension": OUTPUT_DIMENSION,
+        "output_dtype": "float",
+    }
 
-    return embedding[0].cpu().tolist()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+
+        time.sleep(22)
+        
+        response = httpx.post(
+            VOYAGE_API_URL,
+            headers=headers,
+            json=payload,
+            timeout=60.0,
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+        embedding = data["data"][0]["embedding"]
+
+        # Normalize so dot product gives cosine similarity.
+        magnitude = math.sqrt(
+            sum(value * value for value in embedding)
+        )
+
+        if magnitude == 0:
+            raise ValueError("Received a zero embedding vector")
+
+        return [
+            float(value / magnitude)
+            for value in embedding
+        ]
+
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(
+            f"Voyage API error: {exc.response.status_code} "
+            f"- {exc.response.text}"
+        ) from exc
+
+    except httpx.RequestError as exc:
+        raise RuntimeError(
+            f"Could not connect to Voyage API: {exc}"
+        ) from exc
 
 
 def generate_document_embedding(text: str) -> list[float]:
-    return generate_embedding(text)
+    return generate_embedding(text, input_type="document")
 
 
 def generate_query_embedding(text: str) -> list[float]:
-    query = (
-        "Represent this sentence for searching relevant passages: "
-        + text
-    )
-
-    return generate_embedding(query)
+    return generate_embedding(text, input_type="query")
