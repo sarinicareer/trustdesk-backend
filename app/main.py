@@ -15,6 +15,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "https://trustdesk-frontend.vercel.app",
+        "https://trustdesk-frontend-hbgqnxn47-sarinicareer.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
